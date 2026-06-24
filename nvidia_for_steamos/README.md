@@ -2,7 +2,6 @@
 
 > Installs proprietary NVIDIA drivers on SteamOS (Arch-based, immutable filesystem)
 
-[![ShellCheck](https://github.com/YOUR_USERNAME/nvidia-for-steamos/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/YOUR_USERNAME/nvidia-for-steamos/actions/workflows/shellcheck.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ---
@@ -12,11 +11,12 @@
 SteamOS uses a read-only, immutable root filesystem. This makes installing third-party drivers — including proprietary NVIDIA drivers — a non-trivial process. `nvidia-for-steamos` automates every step:
 
 1. Temporarily unlocks the read-only rootfs
-2. Initialises the pacman keyring
+2. Wipes and reinitialises the pacman keyring (archlinux + holo)
 3. Installs `nvidia`, `nvidia-utils`, and `lib32-nvidia-utils`
-4. Adds NVIDIA modules to `/etc/mkinitcpio.conf` and rebuilds the initramfs
-5. Enables DRM kernel mode-setting in GRUB
-6. Re-locks the filesystem
+4. Removes the `kms` hook from `/etc/mkinitcpio.conf` (required for proprietary NVIDIA driver)
+5. Adds NVIDIA modules to `/etc/mkinitcpio.conf` and rebuilds the initramfs
+6. Enables DRM kernel mode-setting and disables fbdev in GRUB
+7. Re-locks the filesystem
 
 > **Warning**
 > Valve OTA updates may re-lock the filesystem and revert driver changes. Re-run this script after major SteamOS updates.
@@ -38,8 +38,8 @@ SteamOS uses a read-only, immutable root filesystem. This makes installing third
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/YOUR_USERNAME/nvidia-for-steamos.git
-cd nvidia-for-steamos
+git clone https://github.com/404-not-found129/nvidia_for_steamos.git
+cd nvidia_for_steamos/nvidia_for_steamos
 
 # 2. Make the script executable
 chmod +x install.sh
@@ -66,11 +66,14 @@ steamos-readonly disable
 The rootfs is unlocked for the duration of the install, then re-locked at the end. A `trap` on `EXIT` ensures it is re-locked even if the script crashes.
 
 ### Keyring Initialisation
-```
+```bash
+rm -rf /etc/pacman.d/gnupg/
 pacman-key --init
 pacman-key --populate archlinux
+pacman-key --populate holo
+pacman -Sy --noconfirm archlinux-keyring holo-keyring
 ```
-Required to authenticate packages from the Arch Linux repositories.
+The gnupg directory is wiped first to remove any stale or corrupt state from previous runs or OTA updates. Both the Arch Linux and Holo (SteamOS/Valve) keyrings are populated. On SteamOS 3.5+, skipping the `holo` keyring causes "unknown trust" signature errors.
 
 ### Package Installation
 ```
@@ -82,10 +85,21 @@ The following modules are appended to `MODULES=()` in `/etc/mkinitcpio.conf`:
 ```
 nvidia  nvidia_modeset  nvidia_uvm  nvidia_drm
 ```
-Existing entries are preserved and duplicates are skipped. The initramfs is then rebuilt with `mkinitcpio -P`.
+Existing entries are preserved and duplicates are skipped.
+
+The `kms` hook is also **removed** from `HOOKS=()`. The proprietary NVIDIA driver must not coexist with the `kms` hook, which loads the kernel's generic modesetting driver early and conflicts with NVIDIA's DRM initialisation.
+
+The initramfs is then rebuilt with `mkinitcpio -P`.
 
 ### DRM Kernel Mode-Setting
-`nvidia-drm.modeset=1` is appended to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, and `grub-mkconfig` regenerates `/boot/grub/grub.cfg`. The script is idempotent — it will not duplicate the parameter on re-runs.
+Two parameters are appended to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`:
+
+| Parameter | Purpose |
+|---|---|
+| `nvidia-drm.modeset=1` | Enables DRM kernel mode-setting for the NVIDIA driver |
+| `nvidia-drm.fbdev=0` | Disables NVIDIA fbdev emulation (prevents boot freezes on driver 570+) |
+
+`grub-mkconfig` regenerates `/boot/grub/grub.cfg`. The script is idempotent — it will not duplicate parameters on re-runs.
 
 ### Backups
 Before modifying any configuration file, a timestamped backup is created:
@@ -164,12 +178,25 @@ lsmod | grep nvidia
 dmesg | grep -i nvidia
 ```
 
-### Pacman keyring errors
-If you see `invalid or corrupted package` errors:
+### Pacman keyring errors ("unknown trust" / "invalid or corrupted package")
+SteamOS 3.5+ requires the `holo` keyring in addition to the Arch Linux keyring. If you encounter keyring errors, run:
 ```bash
-sudo pacman-key --refresh-keys
-sudo pacman -Sy archlinux-keyring
+sudo steamos-readonly disable
+sudo rm -rf /etc/pacman.d/gnupg/
+sudo pacman-key --init
+sudo pacman-key --populate archlinux
+sudo pacman-key --populate holo
+sudo pacman -Sy archlinux-keyring holo-keyring
+sudo steamos-readonly enable
 ```
+
+### Screen goes blank / "no signal" after reboot
+Ensure both GRUB parameters are present:
+```bash
+grep GRUB_CMDLINE_LINUX_DEFAULT /etc/default/grub
+# Should contain: nvidia-drm.modeset=1 nvidia-drm.fbdev=0
+```
+If missing, re-run the script or add them manually and run `sudo grub-mkconfig -o /boot/grub/grub.cfg`.
 
 ---
 

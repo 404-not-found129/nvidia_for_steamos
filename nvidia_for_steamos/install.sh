@@ -26,9 +26,9 @@
 # SOFTWARE.
 #
 # =============================================================================
-# Version:  1.0.0
+# Version:  1.1.0
 # Author:   nvidia-for-steamos contributors
-# Repo:     https://github.com/YOUR_USERNAME/nvidia-for-steamos
+# Repo:     https://github.com/404-not-found129/nvidia_for_steamos
 #
 # Usage:
 #   chmod +x install.sh
@@ -53,14 +53,18 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-readonly SCRIPT_VERSION="1.0.0"
+readonly SCRIPT_VERSION="1.1.0"
 readonly SCRIPT_NAME="nvidia-for-steamos"
 readonly MKINITCPIO_CONF="/etc/mkinitcpio.conf"
 readonly GRUB_DEFAULT="/etc/default/grub"
 readonly GRUB_CMDLINE_KEY="GRUB_CMDLINE_LINUX_DEFAULT"
-readonly NVIDIA_DRM_PARAM="nvidia-drm.modeset=1"
+readonly NVIDIA_DRM_MODESET="nvidia-drm.modeset=1"
+readonly NVIDIA_DRM_FBDEV="nvidia-drm.fbdev=0"
 # Modules to inject into initramfs (order matters for DRM)
 readonly NVIDIA_MODULES=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)
+# The 'kms' hook must be removed from mkinitcpio HOOKS when using the
+# proprietary NVIDIA driver to prevent early-KMS conflicts at boot.
+readonly KMS_HOOK="kms"
 
 # ---------------------------------------------------------------------------
 # Terminal colors via tput (gracefully degrade if tput is unavailable)
@@ -163,11 +167,16 @@ prompt_user_consent() {
   This script will make the following system-level changes:
 
     1. Temporarily unlock the SteamOS read-only root filesystem
-    2. Reinitialise the pacman keyring and trust the Arch Linux keyring
-    3. Install: nvidia, nvidia-utils, lib32-nvidia-utils
-    4. Add NVIDIA modules to /etc/mkinitcpio.conf and rebuild initramfs
-    5. Append 'nvidia-drm.modeset=1' to GRUB_CMDLINE_LINUX_DEFAULT
-    6. Run 'grub-mkconfig' to regenerate the GRUB configuration
+    2. Wipe and reinitialise the pacman keyring (gnupg directory)
+    3. Populate both the Arch Linux and Holo (SteamOS) keyrings
+    4. Refresh keyring packages (archlinux-keyring, holo-keyring)
+    5. Install: nvidia, nvidia-utils, lib32-nvidia-utils
+    6. Remove the 'kms' hook from /etc/mkinitcpio.conf (required for
+       proprietary NVIDIA driver — prevents early-KMS conflicts)
+    7. Add NVIDIA modules to /etc/mkinitcpio.conf and rebuild initramfs
+    8. Append 'nvidia-drm.modeset=1' and 'nvidia-drm.fbdev=0' to
+       GRUB_CMDLINE_LINUX_DEFAULT
+    9. Run 'grub-mkconfig' to regenerate the GRUB configuration
 
   RISKS:
     - SteamOS OTA updates may re-lock the filesystem and revert these changes.
@@ -201,11 +210,29 @@ unlock_filesystem() {
 init_keyring() {
     banner "Initialising Pacman Keyring"
 
+    # Wipe any stale or corrupted gnupg state — mirrors what steamos-devmode
+    # does internally. Without this, a corrupt keyring from a previous run or
+    # an OTA update can cause silent failures during --init.
+    info "Removing stale gnupg keyring state..."
+    rm -rf /etc/pacman.d/gnupg/ || true
+
     info "Initialising keyring..."
     pacman-key --init
 
     info "Populating Arch Linux keyring..."
     pacman-key --populate archlinux
+
+    # SteamOS ships its own 'holo' keyring for Valve-signed packages.
+    # Without populating it, packages signed by Valve's CI builder will
+    # fail with "unknown trust" errors on SteamOS 3.5+.
+    info "Populating Holo (SteamOS) keyring..."
+    pacman-key --populate holo
+
+    # Sync package databases and refresh the keyring packages themselves
+    # before installing anything else. This ensures signature verification
+    # works correctly for all subsequent package operations.
+    info "Synchronising package databases and refreshing keyring packages..."
+    pacman -Sy --noconfirm archlinux-keyring holo-keyring
 
     success "Pacman keyring ready."
 }
@@ -216,9 +243,6 @@ init_keyring() {
 install_nvidia_packages() {
     banner "Installing NVIDIA Packages"
 
-    info "Synchronising package databases..."
-    pacman -Sy --noconfirm
-
     local packages=(nvidia nvidia-utils lib32-nvidia-utils)
     info "Installing: ${packages[*]}"
     pacman -S --noconfirm --needed "${packages[@]}"
@@ -227,7 +251,7 @@ install_nvidia_packages() {
 }
 
 # ---------------------------------------------------------------------------
-# mkinitcpio — add NVIDIA modules to initramfs
+# mkinitcpio — configure NVIDIA modules and remove kms hook
 # ---------------------------------------------------------------------------
 configure_initramfs() {
     banner "Configuring Initramfs (mkinitcpio)"
@@ -241,12 +265,11 @@ configure_initramfs() {
     cp "${MKINITCPIO_CONF}" "${backup}"
     info "Backup created: ${backup}"
 
-    # Extract the current MODULES=(…) value
+    # --- Step 1: Add NVIDIA modules to MODULES=() ---
     local current_modules
     current_modules=$(grep -E '^MODULES=\(' "${MKINITCPIO_CONF}" \
                       | sed 's/MODULES=(\(.*\))/\1/')
 
-    # Build a deduplicated list: existing modules + NVIDIA modules
     local -A seen
     local new_modules=()
 
@@ -270,7 +293,6 @@ configure_initramfs() {
     local new_modules_str
     new_modules_str="${new_modules[*]}"
 
-    # Replace the MODULES line in-place (use a temp file for portability)
     local tmp
     tmp=$(mktemp)
     sed "s|^MODULES=(.*)$|MODULES=(${new_modules_str})|" \
@@ -279,13 +301,38 @@ configure_initramfs() {
 
     success "mkinitcpio.conf updated: MODULES=(${new_modules_str})"
 
+    # --- Step 2: Remove the 'kms' hook from HOOKS=() ---
+    # The proprietary NVIDIA driver must not coexist with the 'kms' hook in
+    # the initramfs. The kms hook loads the kernel's modesetting driver early,
+    # which conflicts with NVIDIA's own DRM modeset initialisation and can
+    # cause the system to hang or fail to boot.
+    local current_hooks
+    current_hooks=$(grep -E '^HOOKS=\(' "${MKINITCPIO_CONF}" \
+                    | sed 's/HOOKS=(\(.*\))/\1/')
+
+    if echo "${current_hooks}" | grep -qw "${KMS_HOOK}"; then
+        local new_hooks
+        # Remove the kms token (handles leading/trailing/middle whitespace)
+        new_hooks=$(echo "${current_hooks}" \
+                    | sed "s/\b${KMS_HOOK}\b//g" \
+                    | tr -s ' ' \
+                    | sed 's/^ //;s/ $//')
+        tmp=$(mktemp)
+        sed "s|^HOOKS=(.*)$|HOOKS=(${new_hooks})|" \
+            "${MKINITCPIO_CONF}" > "${tmp}"
+        mv "${tmp}" "${MKINITCPIO_CONF}"
+        warn "Removed '${KMS_HOOK}' hook from HOOKS. This is required for the proprietary NVIDIA driver."
+    else
+        info "'${KMS_HOOK}' hook not present in HOOKS. No change needed."
+    fi
+
     info "Regenerating initramfs for all presets (mkinitcpio -P)..."
     mkinitcpio -P
     success "Initramfs rebuilt."
 }
 
 # ---------------------------------------------------------------------------
-# GRUB — enable DRM kernel mode-setting
+# GRUB — enable DRM kernel mode-setting and disable fbdev
 # ---------------------------------------------------------------------------
 configure_grub() {
     banner "Configuring GRUB (DRM Kernel Mode-Setting)"
@@ -298,25 +345,42 @@ configure_grub() {
     cp "${GRUB_DEFAULT}" "${backup}"
     info "Backup created: ${backup}"
 
-    # Read the current value of GRUB_CMDLINE_LINUX_DEFAULT
     local current_cmdline
     current_cmdline=$(grep -E "^${GRUB_CMDLINE_KEY}=" "${GRUB_DEFAULT}" \
                       | sed "s/^${GRUB_CMDLINE_KEY}=\"//;s/\"$//")
 
-    if echo "${current_cmdline}" | grep -q "${NVIDIA_DRM_PARAM}"; then
-        info "'${NVIDIA_DRM_PARAM}' is already present in ${GRUB_CMDLINE_KEY}. Skipping."
-    else
-        local new_cmdline="${current_cmdline} ${NVIDIA_DRM_PARAM}"
-        # Trim leading whitespace if the original value was empty
-        new_cmdline="${new_cmdline# }"
+    local new_cmdline="${current_cmdline}"
+    local changed=0
 
+    # Append nvidia-drm.modeset=1 if not already present
+    if echo "${new_cmdline}" | grep -q "${NVIDIA_DRM_MODESET}"; then
+        info "'${NVIDIA_DRM_MODESET}' is already present. Skipping."
+    else
+        new_cmdline="${new_cmdline} ${NVIDIA_DRM_MODESET}"
+        new_cmdline="${new_cmdline# }"
+        success "Appended '${NVIDIA_DRM_MODESET}'."
+        changed=1
+    fi
+
+    # Append nvidia-drm.fbdev=0 if not already present.
+    # Required on modern NVIDIA drivers (570+) to prevent boot freezes
+    # caused by the NVIDIA fbdev emulation conflicting with the display
+    # manager on kernels that enable fbdev by default.
+    if echo "${new_cmdline}" | grep -q "${NVIDIA_DRM_FBDEV}"; then
+        info "'${NVIDIA_DRM_FBDEV}' is already present. Skipping."
+    else
+        new_cmdline="${new_cmdline} ${NVIDIA_DRM_FBDEV}"
+        new_cmdline="${new_cmdline# }"
+        success "Appended '${NVIDIA_DRM_FBDEV}'."
+        changed=1
+    fi
+
+    if [[ $changed -eq 1 ]]; then
         local tmp
         tmp=$(mktemp)
         sed "s|^${GRUB_CMDLINE_KEY}=.*$|${GRUB_CMDLINE_KEY}=\"${new_cmdline}\"|" \
             "${GRUB_DEFAULT}" > "${tmp}"
         mv "${tmp}" "${GRUB_DEFAULT}"
-
-        success "Appended '${NVIDIA_DRM_PARAM}' to ${GRUB_CMDLINE_KEY}."
     fi
 
     info "Regenerating GRUB configuration..."
@@ -343,9 +407,11 @@ prompt_reboot() {
     cat <<'EOF'
   All changes have been applied successfully:
 
+    [✓] Pacman keyring wiped and reinitialised (archlinux + holo)
     [✓] NVIDIA packages installed
+    [✓] 'kms' hook removed from initramfs HOOKS
     [✓] Kernel modules added to initramfs
-    [✓] DRM mode-setting enabled in GRUB
+    [✓] DRM mode-setting and fbdev parameters enabled in GRUB
     [✓] Root filesystem re-locked
 
   A reboot is REQUIRED to load the new NVIDIA kernel modules.
